@@ -762,7 +762,11 @@ function renderEdges() {
 function renderConnectGrid() {
     connectGridEl.innerHTML = '';
     snapCursorEl.setAttribute('display', 'none');
-    if (!state.connecting) return;
+    if (!state.connecting) {
+        const originLabel = document.querySelector('#origin-marker text');
+        if (originLabel) originLabel.style.display = ''; // Restore visibility
+        return;
+    }
 
     const canvasRect = svgEl.getBoundingClientRect();
     const w0s = screenToWorld(0, 0);
@@ -790,21 +794,14 @@ function renderConnectGrid() {
             dot.dataset.wy = snapped.y;
             frag.appendChild(dot);
 
-            // Coordinate label in LaTeX-style coords: (x, y)
-            const lx = +(snapped.x / GRID).toFixed(1);
-            const ly = +(-snapped.y / GRID).toFixed(1);
-            const lbl = svgNS('text');
-            lbl.setAttribute('x', snapped.x + dotR + 1.5 / vp.scale);
-            lbl.setAttribute('y', snapped.y - dotR - 1 / vp.scale);
-            lbl.setAttribute('font-size', fontSize);
-            lbl.setAttribute('fill', 'rgba(59,130,246,0.65)');
-            lbl.setAttribute('font-family', 'JetBrains Mono, Consolas, monospace');
-            lbl.setAttribute('pointer-events', 'none');
-            lbl.textContent = `(${lx},${ly})`;
-            frag.appendChild(lbl);
+            // No longer displaying coordinate labels to declutter during connection
         }
     }
     connectGridEl.appendChild(frag);
+
+    // Hide origin marker text while connecting
+    const originLabel = document.querySelector('#origin-marker text');
+    if (originLabel) originLabel.style.display = 'none';
 
     // Show snap cursor if we have a position
     if (state.connectSnap) {
