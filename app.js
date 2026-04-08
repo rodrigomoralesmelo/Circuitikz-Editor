@@ -61,6 +61,7 @@ const state = {
     panning:      null,   // {startX, startY, vpX0, vpY0}
     connectSnap:  null,   // {x,y} snapped cursor in world
     counter: 0,
+    typeCounters: {},     // {type: count} for per-type label numbering
     // Firebase / User state
     user:         null,   // {uid, name, picture, email}
     currentFileId: null,  // ID of the project open in Firebase
@@ -191,6 +192,7 @@ function newProject() {
     state.nodes = [];
     state.edges = [];
     state.counter = 0;
+    state.typeCounters = {};
     state.selectedId = null;
     state.selectedType = null;
     state.currentFileId = null;
@@ -199,8 +201,9 @@ function newProject() {
     saveToLocalStorage();
 }
 
-function exportLocalFile() {
-    const data = snapshot();
+async function exportLocalFile() {
+    const thumb = await captureCanvasThumbnail();
+    const data = snapshotWithThumb(thumb);
     const blob = new Blob([data], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -238,10 +241,13 @@ async function saveToCloud() {
     let projectName = prompt("Nombre del circuito:", state.currentFileId ? "Mi Circuito (Actualizado)" : "Nuevo Circuito");
     if (!projectName) return;
 
+    const thumbnail = await captureCanvasThumbnail();
+
     const projectData = {
         userId: state.user.uid,
         name: projectName,
         content: snapshot(),
+        thumbnail: thumbnail || '',
         updatedAt: firebase.firestore.FieldValue.serverTimestamp()
     };
 
@@ -260,6 +266,57 @@ async function saveToCloud() {
         console.error("Error saving to Firestore:", e);
         alert("Error al guardar en la nube: " + e.message);
     }
+}
+
+// ─────────────────────────────────────────────────────
+// CANVAS THUMBNAIL CAPTURE
+// ─────────────────────────────────────────────────────
+async function captureCanvasThumbnail(maxW = 280, maxH = 180) {
+    // Serialize the current circuit SVG
+    const serializer = new XMLSerializer();
+    const svgClone = svgEl.cloneNode(true);
+    // Remove interactive layers
+    const connectGrid = svgClone.querySelector('#connect-grid');
+    if (connectGrid) connectGrid.innerHTML = '';
+    const snapCursor = svgClone.querySelector('#snap-cursor');
+    if (snapCursor) snapCursor.setAttribute('display', 'none');
+    const tempEdge = svgClone.querySelector('#temp-edge');
+    if (tempEdge) tempEdge.setAttribute('display', 'none');
+
+    // Set explicit dimensions
+    const rect = svgEl.getBoundingClientRect();
+    svgClone.setAttribute('width', rect.width);
+    svgClone.setAttribute('height', rect.height);
+
+    const svgData = serializer.serializeToString(svgClone);
+    const svgBlob = new Blob([svgData], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(svgBlob);
+
+    return new Promise(resolve => {
+        const img = new Image();
+        img.onload = () => {
+            const canvas = document.createElement('canvas');
+            canvas.width  = maxW;
+            canvas.height = maxH;
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#f6f9ff';
+            ctx.fillRect(0, 0, maxW, maxH);
+            const scale = Math.min(maxW / img.naturalWidth, maxH / img.naturalHeight);
+            const drawW = img.naturalWidth  * scale;
+            const drawH = img.naturalHeight * scale;
+            const offsetX = (maxW - drawW) / 2;
+            const offsetY = (maxH - drawH) / 2;
+            ctx.drawImage(img, offsetX, offsetY, drawW, drawH);
+            URL.revokeObjectURL(url);
+            try {
+                resolve(canvas.toDataURL('image/jpeg', 0.55));
+            } catch(err) {
+                resolve(null);
+            }
+        };
+        img.onerror = () => { URL.revokeObjectURL(url); resolve(null); };
+        img.src = url;
+    });
 }
 
 async function listCloudProjects() {
@@ -290,10 +347,14 @@ async function listCloudProjects() {
             
             // Format date
             const date = data.updatedAt ? data.updatedAt.toDate().toLocaleDateString() : 'Recién creado';
+            const thumbSrc = data.thumbnail || '';
+            const thumbHtml = thumbSrc
+                ? `<img class="project-thumb" src="${thumbSrc}" alt="miniatura" onerror="this.style.display='none'">`
+                : `<div class="project-thumb-empty"><i data-lucide="cpu"></i></div>`;
 
             card.innerHTML = `
                 <div class="project-info" onclick="loadFromCloud('${doc.id}')">
-                    <i data-lucide="file-json"></i>
+                    ${thumbHtml}
                     <div class="project-details">
                         <span class="project-name">${data.name}</span>
                         <span class="project-date">${date}</span>
@@ -354,7 +415,10 @@ async function deleteFromCloud(event, projectId) {
 const history = { past: [], future: [] };
 
 function snapshot() {
-    return JSON.stringify({ nodes: state.nodes, edges: state.edges, counter: state.counter });
+    return JSON.stringify({ nodes: state.nodes, edges: state.edges, counter: state.counter, typeCounters: state.typeCounters });
+}
+function snapshotWithThumb(thumbnail) {
+    return JSON.stringify({ nodes: state.nodes, edges: state.edges, counter: state.counter, typeCounters: state.typeCounters, thumbnail });
 }
 function pushHistory() {
     history.past.push(snapshot());
@@ -368,6 +432,7 @@ function restoreSnap(s) {
     state.nodes   = d.nodes;
     state.edges   = d.edges;
     state.counter = d.counter;
+    state.typeCounters = d.typeCounters || {};
     state.selectedId = null; state.selectedType = null;
     state.dragging = null;   state.connecting   = null;
 }
@@ -390,6 +455,29 @@ function updateUndoUI() {
     if (u) u.disabled = !history.past.length;
     if (r) r.disabled = !history.future.length;
 }
+
+// ─────────────────────────────────────────────────────
+// LABEL PREFIXES (per component type)
+// ─────────────────────────────────────────────────────
+const LABEL_PREFIX = {
+    R:           'R',
+    C:           'C',
+    L:           'L',
+    V:           'V',
+    sV:          'V',
+    ground:      'GND',
+    npn:         'Q',
+    pnp:         'Q',
+    opamp:       'U',
+    transformer: 'T',
+    cvsource:    'E',
+    cisource:    'G',
+    switch:      'S',
+    diode:       'D',
+    zener:       'D_Z',
+    led:         'D_L',
+    schottky:    'D_S',
+};
 
 // ─────────────────────────────────────────────────────
 // COMPONENT DEFINITIONS
@@ -492,19 +580,51 @@ const COMP = {
     },
     transformer: {
         label: 'Transformador',
-        shape: `<path d="M-20,-20 L-20,-12 C-10,-12 -10,0 -20,0 C-10,0 -10,12 -20,12 L-20,20" fill="none" stroke="currentColor" stroke-width="2"/>
-<path d="M20,-20 L20,-12 C10,-12 10,0 20,0 C10,0 10,12 20,12 L20,20" fill="none" stroke="currentColor" stroke-width="2"/>
-<line x1="-4" y1="-16" x2="-4" y2="16" stroke="currentColor" stroke-width="2"/>
-<line x1="4" y1="-16" x2="4" y2="16" stroke="currentColor" stroke-width="2"/>`,
+        shape: `<path d="M-30,-20 L-30,-14 C-22,-14 -22,-6 -30,-6 C-22,-6 -22,2 -30,2 C-22,2 -22,10 -30,10 L-30,20" fill="none" stroke="currentColor" stroke-width="2"/>
+<path d="M30,-20 L30,-14 C22,-14 22,-6 30,-6 C22,-6 22,2 30,2 C22,2 22,10 30,10 L30,20" fill="none" stroke="currentColor" stroke-width="2"/>
+<line x1="-5" y1="-18" x2="-5" y2="18" stroke="currentColor" stroke-width="2"/>
+<line x1="5" y1="-18" x2="5" y2="18" stroke="currentColor" stroke-width="2"/>`,
         ports: [
-            { id: 'A1', x: -20, y: -20 },
-            { id: 'A2', x: -20, y: 20 },
-            { id: 'B1', x: 20, y: -20 },
-            { id: 'B2', x: 20, y: 20 }
+            { id: 'A1', x: -30, y: -20 },
+            { id: 'A2', x: -30, y: 20 },
+            { id: 'B1', x: 30, y: -20 },
+            { id: 'B2', x: 30, y: 20 }
         ],
         latexType: 'node',
-        latexShape: 'transformer',
+        latexShape: 'transformer core',
         bipoleType: null,
+    },
+    diode: {
+        label: 'Diodo',
+        shape: `<path d="M-20,0 L-6,0 M6,0 L20,0 M-6,-9 L-6,9 L6,0 Z M6,-9 L6,9" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>`,
+        ports: [{ id: 'a', x: -20, y: 0 }, { id: 'b', x: 20, y: 0 }],
+        latexShape: 'diodeshape',
+        bipoleType: 'D',
+    },
+    zener: {
+        label: 'Zener',
+        shape: `<path d="M-20,0 L-6,0 M6,0 L20,0 M-6,-9 L-6,9 L6,0 Z M6,-9 L6,9 M6,9 L10,9 M6,-9 L2,-9" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>`,
+        ports: [{ id: 'a', x: -20, y: 0 }, { id: 'b', x: 20, y: 0 }],
+        latexShape: 'zenerdiodeshape',
+        bipoleType: 'zD',
+    },
+    led: {
+        label: 'LED',
+        shape: `<path d="M-20,0 L-6,0 M6,0 L20,0 M-6,-9 L-6,9 L6,0 Z M6,-9 L6,9" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+<line x1="2" y1="-13" x2="9" y2="-19" stroke="currentColor" stroke-width="1.5" marker-end="url(#arrow)"/>
+<line x1="6" y1="-10" x2="13" y2="-16" stroke="currentColor" stroke-width="1.5"/>
+<path d="M9,-19 L7,-15 M9,-19 L13,-17" fill="none" stroke="currentColor" stroke-width="1.2"/>
+<path d="M13,-16 L11,-12 M13,-16 L17,-14" fill="none" stroke="currentColor" stroke-width="1.2"/>`,
+        ports: [{ id: 'a', x: -20, y: 0 }, { id: 'b', x: 20, y: 0 }],
+        latexShape: 'ledsymbol',
+        bipoleType: 'leD',
+    },
+    schottky: {
+        label: 'Schottky',
+        shape: `<path d="M-20,0 L-6,0 M6,0 L20,0 M-6,-9 L-6,9 L6,0 Z M6,-9 L6,9 M4,-9 L4,-7 L6,-7 M6,9 L6,7 L8,7" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>`,
+        ports: [{ id: 'a', x: -20, y: 0 }, { id: 'b', x: 20, y: 0 }],
+        latexShape: 'schottkydiodeshape',
+        bipoleType: 'sD',
     },
     cvsource: {
         label: 'Fuente cV',
@@ -637,7 +757,6 @@ function renderNodes() {
         g.dataset.nodeId = node.id;
 
         if (def.sourceType) {
-            // ... (rest of sourceType logic remains same)
             const dyn = svgNS('g');
             dyn.setAttribute('transform', `rotate(${node.rotation})`);
             dyn.innerHTML = shapeDynamicStr;
@@ -675,17 +794,18 @@ function renderNodes() {
             g.appendChild(inner);
         }
 
-        // Label (always upright, outside viewport to avoid flip)
-        const lbl = svgNS('text');
-        lbl.setAttribute('x', '0');
-        lbl.setAttribute('y', '-26');
-        lbl.setAttribute('text-anchor', 'middle');
-        lbl.setAttribute('class', 'node-label');
-        lbl.textContent = node.label || node.id;
-        g.appendChild(lbl);
-
         g.addEventListener('mousedown', onNodeMousedown);
         nodesLayer.appendChild(g);
+
+        // ── Label always horizontal: append AFTER the group (world coords) ──
+        const lbl = svgNS('text');
+        lbl.setAttribute('x', node.x);
+        lbl.setAttribute('y', node.y - 28);
+        lbl.setAttribute('text-anchor', 'middle');
+        lbl.setAttribute('class', 'node-label' + (sel ? ' selected' : ''));
+        lbl.setAttribute('pointer-events', 'none');
+        lbl.textContent = node.label || node.id;
+        nodesLayer.appendChild(lbl);
     }
 }
 
@@ -708,10 +828,10 @@ function maketerminal(port, nodeId, nodePos, isConnecting) {
         lbl.setAttribute('x', port.x);
         lbl.setAttribute('y', port.y + 10);
         lbl.setAttribute('text-anchor', 'middle');
-        lbl.setAttribute('font-size', '7');
-        lbl.setAttribute('fill', 'rgba(59,130,246,0.5)');
+        lbl.setAttribute('font-size', '6');
+        lbl.setAttribute('fill', 'rgba(59,130,246,0.32)');
         lbl.setAttribute('pointer-events', 'none');
-        lbl.textContent = `(${lx},${ly})`;
+        lbl.textContent = `${lx},${ly}`;
         g.appendChild(lbl);
     }
 
@@ -917,8 +1037,15 @@ function setupSidebarDrag() {
         pushHistory();
         const pt = snapPt(svgWorldPt(e));
         state.counter++;
-        const id = type === 'ground' ? `G${state.counter}` : `${type}${state.counter}`;
-        const node = { id, type, x: pt.x, y: pt.y, rotation: 0, label: id, color: 'black' };
+
+        // Per-type counter for readable labels
+        state.typeCounters[type] = (state.typeCounters[type] || 0) + 1;
+        const n = state.typeCounters[type];
+        const prefix = LABEL_PREFIX[type] || type;
+        const label  = `${prefix}_${n}`;
+        const id = `${type}_${state.counter}`;
+
+        const node = { id, type, x: pt.x, y: pt.y, rotation: 0, label, color: 'black' };
         if (type === 'switch') node.isOpen = true;
         state.nodes.push(node);
         state.selectedId   = id;
@@ -1372,6 +1499,7 @@ function generateLatex() {
                 l: cleanLabel,
                 labelStyle: def.labelStyle || 'inline',  // 'l' for sources, 'inline' for R/L/C
                 mirrored: !!node.mirrored,
+                reversed: false,
                 isOpen: node.isOpen !== false,
                 color: node.color || 'black'
             });
@@ -1391,7 +1519,8 @@ function generateLatex() {
                 wireSegments.push({
                     x1: pts[i].x, y1: pts[i].y,
                     x2: pts[i+1].x, y2: pts[i+1].y,
-                    type: 'short'
+                    type: 'short',
+                    reversed: false
                 });
             }
         }
@@ -1402,7 +1531,7 @@ function generateLatex() {
     const chains = [];
 
     while (allSegments.length > 0) {
-        let seg = allSegments.pop();
+        let seg = allSegments.shift();
         let chain = [seg];
         let changed = true;
 
@@ -1420,6 +1549,7 @@ function generateLatex() {
                 let next = allSegments.splice(nextIdx, 1)[0];
                 if (Math.abs(next.x2 - tail.x2) < 0.1 && Math.abs(next.y2 - tail.y2) < 0.1) {
                     [next.x1, next.y1, next.x2, next.y2] = [next.x2, next.y2, next.x1, next.y1];
+                    next.reversed = !next.reversed;
                 }
                 chain.push(next);
                 changed = true;
@@ -1435,6 +1565,7 @@ function generateLatex() {
                 let prev = allSegments.splice(prevIdx, 1)[0];
                 if (Math.abs(prev.x1 - head.x1) < 0.1 && Math.abs(prev.y1 - head.y1) < 0.1) {
                     [prev.x1, prev.y1, prev.x2, prev.y2] = [prev.x2, prev.y2, prev.x1, prev.y1];
+                    prev.reversed = !prev.reversed;
                 }
                 chain.unshift(prev);
                 changed = true;
@@ -1475,16 +1606,19 @@ function generateLatex() {
                     actualType = 'closing switch';
                 }
 
+                const shouldInvert = seg.mirrored !== seg.reversed; // XOR
+
                 if (seg.labelStyle === 'l') {
                     // Sources use l= parameter: to[vsource, l=$V_s$]
                     const opt = [actualType];
-                    if (seg.mirrored) opt.push('invert');
+                    if (shouldInvert) opt.push('invert');
                     if (seg.color && seg.color !== 'black') opt.push(`color=${seg.color}`);
                     opt.push(`l=${seg.l}`);
                     chainStr += ` to[${opt.join(', ')}] (${tx}, ${ty})`;
                 } else {
                     // Passive components use inline label: to[R=$R_1$]
                     const opt = [`${actualType}=${seg.l}`];
+                    if (shouldInvert) opt.push('invert');
                     if (seg.color && seg.color !== 'black') opt.push(`color=${seg.color}`);
                     chainStr += ` to[${opt.join(', ')}] (${tx}, ${ty})`;
                 }
@@ -1530,19 +1664,23 @@ function parseLatex() {
         if (isNaN(sx) || isNaN(sy)) continue;
 
         let type = 'R';
-        if      (attrs.includes('ground'))     type = 'ground';
-        else if (attrs.includes('resistor'))   type = 'R';
-        else if (attrs.includes('capacitor'))  type = 'C';
-        else if (attrs.includes('inductor'))   type = 'L';
-        else if (attrs.includes('vsourceAM'))  type = 'V';
-        else if (attrs.includes('vsource'))    type = 'sV';
-        else if (attrs.includes('cvsourceAMshape')) type = 'cvsource';
-        else if (attrs.includes('cisource'))   type = 'cisource';
-        else if (attrs.includes('npn'))        type = 'npn';
-        else if (attrs.includes('pnp'))        type = 'pnp';
-        else if (attrs.includes('op amp'))     type = 'opamp';
-        else if (attrs.includes('transformer'))type = 'transformer';
-        else if (attrs.includes('switch'))      type = 'switch';
+        if      (attrs.includes('ground'))           type = 'ground';
+        else if (attrs.includes('resistor'))         type = 'R';
+        else if (attrs.includes('capacitor'))        type = 'C';
+        else if (attrs.includes('inductor'))         type = 'L';
+        else if (attrs.includes('vsourceAM'))        type = 'V';
+        else if (attrs.includes('vsource'))          type = 'sV';
+        else if (attrs.includes('cvsourceAMshape'))  type = 'cvsource';
+        else if (attrs.includes('cisource'))         type = 'cisource';
+        else if (attrs.includes('npn'))              type = 'npn';
+        else if (attrs.includes('pnp'))              type = 'pnp';
+        else if (attrs.includes('op amp'))           type = 'opamp';
+        else if (attrs.includes('transformer'))      type = 'transformer';
+        else if (attrs.includes('switch'))           type = 'switch';
+        else if (attrs.includes('ledsymbol'))        type = 'led';
+        else if (attrs.includes('zenerdiode'))       type = 'zener';
+        else if (attrs.includes('schottky'))         type = 'schottky';
+        else if (attrs.includes('diode'))            type = 'diode';
 
         let isOpen = true;
         if (attrs.includes('closing switch')) isOpen = false;
